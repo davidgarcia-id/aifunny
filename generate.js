@@ -14,6 +14,24 @@
 // Cost: generation is 1 call per performer per room (same as before). The judge adds up to 1 cheap
 //   call per performer, plus 1 regen generation call only when a set fails. Set JUDGE=off to disable
 //   the judge entirely and run at v2 cost. JUDGE_MODEL defaults to a cheaper model than generation.
+//
+// v3.1 changes (2026-12-16): COST METERING (Agatha pattern). Captures exact token usage from every
+//   API response, computes USD from a versioned RATES table (Anthropic prices verified 2026-12-16),
+//   persists per-run cost to a generator_cost ledger table (CREATE TABLE IF NOT EXISTS — additive,
+//   the generator owns it), prints a cost line every run so it can't fail silently, and enforces a
+//   daily budget (yellow/red/hard-stop, env-overridable) that fails CLOSED past the hard stop and
+//   OPEN-but-loud on a metering-infra error. No change to the show logic or DB insert/rotate.
+//
+// v3.2 changes (2026-12-16): aligned to the Agatha 2.0 cost-accounting spec.
+//   - Capture prompt-cache tokens (cache_creation / cache_read) and price them separately — a tiny
+//     input_tokens no longer implies tiny cost. (Zero today; correct if caching is ever enabled.)
+//   - Unknown model names fall back to Sonnet rates (conservative over-count), never $0, so nothing
+//     slips past the budget guard. Such rows are flagged `estimated`.
+//   - Totals print as "at least $X" whenever any estimated or missing-usage component is present
+//     (lower-bound semantics — never claim a complete figure we don't have).
+//   - Every ledger row carries a run_id so a run's rows group cleanly (Agatha's turn-ID pattern).
+//   Deliberately NOT replicated (AIfunny is single-tenant, no tools/search/aux calls): org/caller/
+//   surface IDs, tool/search/aux-model cost events, and the reply/receipt/ledger three-view split.
 
 const { Pool } = require("pg");
 const pool = new Pool({
@@ -114,7 +132,50 @@ function renderToolkit(ids) {
   return ids.map((id, i) => `${i + 1}. ${MOVES[id] || id}`).join("\n");
 }
 
-async function claude(model, system, user, maxTokens) {
+// ---------------------------------------------------------------------------
+// COST METERING (Agatha pattern: durable per-run metering + versioned rates + budget tiers).
+// Token counts are EXACT (from each API response's usage); only the USD conversion depends on RATES,
+// so a price change never corrupts history. Update RATES and bump RATE_VER together.
+// ---------------------------------------------------------------------------
+const RATE_VER  = 1;
+const RATE_ASOF = "2026-12-16";
+// USD per MILLION tokens. Source: Anthropic pricing, verified 2026-12-16. cacheW/cacheR = prompt-cache
+// 5-minute write / read rates (billed separately from `in`; `in` is the UNCACHED input only).
+const RATES = {
+  "claude-sonnet-4-6":         { in: 3.00, out: 15.00, cacheW: 3.75, cacheR: 0.30 },
+  "claude-haiku-4-5-20251001": { in: 1.00, out: 5.00,  cacheW: 1.25, cacheR: 0.10 },
+  "claude-haiku-4-5":          { in: 1.00, out: 5.00,  cacheW: 1.25, cacheR: 0.10 },
+};
+// Agatha pattern: unknown model names fall back to the PRICIER model (Sonnet), not $0, so an
+// unrecognized model is conservatively over-counted and can never slip past the budget guard unseen.
+const FALLBACK_MODEL = "claude-sonnet-4-6";
+const BUDGET = {                       // USD/day for the generator. Env-overridable. Fail-closed at hardStop.
+  yellow:   parseFloat(process.env.BUDGET_YELLOW   || "0.50"),
+  red:      parseFloat(process.env.BUDGET_RED      || "1.00"),
+  hardStop: parseFloat(process.env.BUDGET_HARDSTOP || "2.00"),
+};
+const METER = {};                      // key "model|phase" -> {model, phase, calls, in, out, cw, cr, missing, estimated}
+function record(model, phase, usage) {
+  const key = model + "|" + phase;
+  const m = METER[key] || (METER[key] = { model, phase, calls: 0, in: 0, out: 0, cw: 0, cr: 0, missing: 0, estimated: !RATES[model] });
+  m.calls++;
+  if (!usage) { m.missing++; return; }   // success with no usage block — unknown tokens; flag, don't assume $0
+  m.in  += usage.input_tokens  || 0;     // UNCACHED input (Anthropic reports cached portions separately)
+  m.out += usage.output_tokens || 0;
+  m.cw  += usage.cache_creation_input_tokens || 0;
+  m.cr  += usage.cache_read_input_tokens     || 0;
+}
+function rateFor(model) {
+  const r = RATES[model];
+  if (r) return r;
+  return Object.assign({ estimated: true }, RATES[FALLBACK_MODEL]); // conservative Sonnet fallback
+}
+function costOf(m) {
+  const r = rateFor(m.model);
+  return (m.in / 1e6) * r.in + (m.out / 1e6) * r.out + (m.cw / 1e6) * (r.cacheW || 0) + (m.cr / 1e6) * (r.cacheR || 0);
+}
+
+async function claude(model, system, user, maxTokens, phase) {
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-api-key": KEY, "anthropic-version": "2023-06-01" },
@@ -122,6 +183,7 @@ async function claude(model, system, user, maxTokens) {
   });
   if (!res.ok) throw new Error("anthropic " + res.status + ": " + (await res.text()).slice(0, 200));
   const data = await res.json();
+  record(model, phase || "generation", data.usage); // exact token usage for cost metering
   return (data.content || []).filter(b => b.type === "text").map(b => b.text).join("");
 }
 
@@ -213,7 +275,7 @@ async function judgeSet(performer, room, out, recent) {
   if (!JUDGE_ON || !lines.length) return { pass: true, skipped: true };
   try {
     const { system, user } = buildJudgePrompt(performer, room, lines, recent);
-    const raw = await claude(JUDGE_MODEL, system, user, 256);
+    const raw = await claude(JUDGE_MODEL, system, user, 256, "judge");
     const s = parseJSON(raw);
     const ax = ["derivative", "craft", "freshness", "persona", "floor"];
     const scores = {};
@@ -270,6 +332,43 @@ async function recentPremises(roomId, handle) {
 
 async function main() {
   if (!KEY) { console.error("Set ANTHROPIC_API_KEY"); process.exit(1); }
+
+  // One run_id groups every ledger row from this run (Agatha's turn-ID pattern).
+  const RUN_ID = new Date().toISOString().replace(/[:.]/g, "-") + "-" + Math.random().toString(36).slice(2, 7);
+
+  // Cost metering: ensure the ledger table exists, then enforce the daily budget.
+  // Fails OPEN on a metering-infra error (loudly — never silently), fails CLOSED on actual over-budget.
+  let overBudget = false;
+  try {
+    await q(`create table if not exists generator_cost (
+      id bigserial primary key,
+      run_id text,
+      run_at timestamptz not null default now(),
+      model text not null, phase text not null, calls int not null,
+      input_tokens bigint not null, output_tokens bigint not null,
+      cache_write_tokens bigint not null default 0,
+      cache_read_tokens bigint not null default 0,
+      est_usd numeric(12,6) not null, estimated boolean not null default false, rate_ver int not null
+    )`);
+    // Defensive, idempotent — brings an older generator_cost table up to the current columns.
+    await q("alter table generator_cost add column if not exists run_id text");
+    await q("alter table generator_cost add column if not exists cache_write_tokens bigint not null default 0");
+    await q("alter table generator_cost add column if not exists cache_read_tokens bigint not null default 0");
+    await q("alter table generator_cost add column if not exists estimated boolean not null default false");
+    const spentToday = parseFloat((await q(
+      "select coalesce(sum(est_usd),0) s from generator_cost where run_at::date = current_date"
+    )).rows[0].s);
+    if (spentToday >= BUDGET.hardStop) overBudget = true;
+    else if (spentToday > 0) console.log(`Budget: $${spentToday.toFixed(4)} spent today (hard stop $${BUDGET.hardStop.toFixed(2)}).`);
+  } catch (e) {
+    console.warn("cost metering setup failed — continuing WITHOUT the budget guard: " + e.message);
+  }
+  if (overBudget) {
+    console.error(`BUDGET HARD STOP: already at/over $${BUDGET.hardStop.toFixed(2)} today. Aborting without generating.`);
+    await pool.end();
+    return;
+  }
+
   const rooms = (await q("select id, slug, name, rules from rooms order by created_at")).rows;
 
   let firstSample = null, genCalls = 0, judgeCalls = 0, totalSegs = 0, regens = 0;
@@ -302,7 +401,7 @@ async function main() {
           attempts++;
           try {
             const { system, user } = buildPrompt(perf, room, performers.length > 1 ? prev : null, recent, judgeNote);
-            out = parseJSON(await claude(MODEL, system, user));
+            out = parseJSON(await claude(MODEL, system, user, undefined, "generation"));
           } catch (e) {
             console.warn(`  ${room.slug}/${perf.handle}: gen attempt ${attempts}: ${e.message}`);
           }
@@ -353,10 +452,45 @@ async function main() {
     });
   }
   console.log(`\nDone: ${genCalls} generation calls + ${judgeCalls} judge calls (${regens} regenerations), ${totalSegs} transcript segments.`);
+
+  // --- cost metering: report this run, persist it to the ledger, print the daily budget tier ---
+  const meters = Object.values(METER);
+  let runUsd = 0, runTok = 0;
+  const lowerBound = meters.some(m => m.estimated || m.missing > 0); // any estimated/unpriced component
+  const atLeast = lowerBound ? "at least " : "";
+  console.log(`\n--- COST (rates v${RATE_VER}, asof ${RATE_ASOF}) ---`);
+  for (const m of meters) {
+    const usd = costOf(m); runUsd += usd; runTok += m.in + m.out + m.cw + m.cr;
+    const cache = (m.cw || m.cr) ? ` + ${m.cw} cacheW + ${m.cr} cacheR` : "";
+    const flag = m.estimated ? "   [EST: unknown model, priced as Sonnet]"
+               : m.missing   ? `   [${m.missing} call(s) returned no usage — tokens undercounted]` : "";
+    console.log(`  ${m.phase}/${m.model}: ${m.calls} calls, ${m.in} in + ${m.out} out${cache} tok = $${usd.toFixed(4)}${flag}`);
+  }
+  console.log(`  RUN TOTAL: ${runTok} tokens = ${atLeast}$${runUsd.toFixed(4)}` +
+    (lowerBound ? "  (lower bound — unpriced/estimated components present)" : ""));
+  try {
+    for (const m of meters) {
+      await q(
+        `insert into generator_cost (run_id, model, phase, calls, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, est_usd, estimated, rate_ver)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [RUN_ID, m.model, m.phase, m.calls, m.in, m.out, m.cw, m.cr, Number(costOf(m).toFixed(6)), !!m.estimated, RATE_VER]
+      );
+    }
+    const totalToday = parseFloat((await q(
+      "select coalesce(sum(est_usd),0) s from generator_cost where run_at::date = current_date"
+    )).rows[0].s);
+    const tier = totalToday >= BUDGET.hardStop ? "OVER HARD STOP"
+               : totalToday >= BUDGET.red ? "RED"
+               : totalToday >= BUDGET.yellow ? "YELLOW" : "OK";
+    console.log(`  TODAY TOTAL: ${atLeast}$${totalToday.toFixed(4)}  [${tier}]  (yellow $${BUDGET.yellow} / red $${BUDGET.red} / stop $${BUDGET.hardStop})`);
+  } catch (e) {
+    console.warn("  cost persist failed (non-fatal — run still shipped): " + e.message);
+  }
+
   await pool.end();
 }
 
-module.exports = { actSegments, parseJSON, buildPrompt, buildJudgePrompt, deriveToolkit, toolkitFor, MOVES, TOOLKITS }; // for tests
+module.exports = { actSegments, parseJSON, buildPrompt, buildJudgePrompt, deriveToolkit, toolkitFor, MOVES, TOOLKITS, record, costOf, rateFor, RATES, METER }; // for tests
 
 // Only run the generator when executed directly (so the module is safe to require for tests).
 if (require.main === module) {
